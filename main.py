@@ -1,32 +1,31 @@
 import requests
 import random
-from bs4 import BeautifulSoup
-from urllib.parse import urljoin
+import concurrent.futures
+
+import pandas as pd
 
 from models.prospectus import Prospectus
-from typing import cast
-
-
-TEST = True
-BASE_URL = "https://www.sgx.com"
-LIST_PAGE = "/securities/ipo-prospectus"
+from constants import TEST, PROSPECTUSES_LINK, NUMBER_OF_PROSPECTUSES_TO_PROCESS
 
 random.seed(26)
 
+def process_single_prospectus(doc: Prospectus) -> dict[str, str]:
+    """Process a single prospectus and return its data row."""
+    doc.process_prospectus()
+    print(f"Extracted data for {doc.name}")
+    return doc.convert_to_excel_row()
+
 # Step 1: get list page
-url = "https://api.sgx.com/ipoprospectus/v1.0/"
-
-params = {
-    "params": "closing_date,name,id,modified_date,url,status",
-    "pagesize": 10 if TEST else 1200,
-    "pagestart": 3 if TEST else 0
-}
-
-headers = {
-    "Accept": "application/json"
-}
-
-r = requests.get(url, params=params, headers=headers)
+r = requests.get(
+    PROSPECTUSES_LINK, 
+    params= {
+        "params": "closing_date,name,id,modified_date,url,status",
+        "pagesize": 5 if TEST else 1200,
+        "pagestart": 3 if TEST else 0
+    }, 
+    headers={
+        "Accept": "application/json"
+    })
 data = r.json()
 
 prospectuses: list[Prospectus] = []
@@ -42,27 +41,25 @@ print("Found IPO pages:", len(data["data"]))
 
 # Step 3: visit each IPO page and find correct prospectus pdf link
 
-prospectuses = random.sample(prospectuses, min(3, len(prospectuses)))
+prospectuses = random.sample(prospectuses, min(NUMBER_OF_PROSPECTUSES_TO_PROCESS, len(prospectuses)))
 
-for doc in prospectuses:
-    print("PROCESSING: ", doc.name)
-    res = requests.get(doc.doc_links_url)
-    s = BeautifulSoup(res.text, "html.parser")
+# Process prospectuses in parallel using threads (I/O-bound tasks)
+rows = []
+with concurrent.futures.ThreadPoolExecutor(max_workers=20) as executor:
+    futures = [executor.submit(process_single_prospectus, doc) for doc in prospectuses]
+    for future in concurrent.futures.as_completed(futures):
+        try:
+            row = future.result()
+            rows.append(row)
+        except Exception as exc:
+            print(f"Error processing prospectus: {exc}")
 
-    pdf_link = ""
+# Build DataFrame from collected rows
+df = pd.DataFrame(rows)
 
-    for a in s.find_all("a", class_="announcement-attachment"):
-        temp = urljoin(BASE_URL, a["href"])
-        if "prospectus" in a["href"].lower():
-            pdf_link = temp
-            break
-        if "final" in a["href"].lower():
-            pdf_link = temp
-        elif not pdf_link:
-            pdf_link = temp
-    if not pdf_link:
-        print(f"WARNING: No suitable prospectus link found for {doc.name}")
+# ensure columns are in a stable order if desired
+# df = df[["name", "issuer_name", "industry", ...]]
 
-    doc.pdf_link = pdf_link
+df.to_excel("prospectus_data.xlsx", index=False)
 
 
